@@ -48,27 +48,29 @@ impl TcpRole {
             }
             Self::Connect { address, port } => {
                 ensure!(port != 0, "상대 포트는 1에서 65535 사이로 지정하세요.");
-                let host = address.trim();
-                let host = host
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(host);
-                ensure!(
-                    !host.is_empty()
-                        && host.len() <= 253
-                        && !host.contains(|c: char| c.is_whitespace()
-                            || c.is_control()
-                            || "/\\[]".contains(c))
-                        && (!host.contains(':') || host.parse::<Ipv6Addr>().is_ok()),
-                    "상대 PC의 IP 주소 또는 호스트 이름만 입력하세요. 포트는 별도 칸에 입력하세요."
-                );
                 Ok(Self::Connect {
-                    address: host.to_owned(),
+                    address: normalize_tcp_address(&address)?.to_owned(),
                     port,
                 })
             }
         }
     }
+}
+
+pub fn normalize_tcp_address(address: &str) -> Result<&str> {
+    let host = address.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ensure!(
+        !host.is_empty()
+            && host.len() <= 253
+            && !host.contains(|c: char| c.is_whitespace() || c.is_control() || "/\\[]".contains(c))
+            && (!host.contains(':') || host.parse::<Ipv6Addr>().is_ok()),
+        "상대 PC의 IP 주소 또는 호스트 이름만 입력하세요. 포트는 별도 칸에 입력하세요."
+    );
+    Ok(host)
 }
 
 pub fn start_tcp_send(runtime: &Handle, source: PathBuf, port: u16) -> Result<Session> {

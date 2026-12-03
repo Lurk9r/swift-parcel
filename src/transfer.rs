@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use crate::protocol::{ALPN, CODE_LIFETIME, Ticket, read_offer, validate_name, write_offer};
 pub use crate::protocol::{Mode, Offer};
 pub use tcp::{
-    TcpRole, start_tcp_receive, start_tcp_receive_in_folder, start_tcp_receive_with_role,
-    start_tcp_send, start_tcp_send_with_role,
+    TcpRole, normalize_tcp_address, start_tcp_receive, start_tcp_receive_in_folder,
+    start_tcp_receive_with_role, start_tcp_send, start_tcp_send_with_role,
 };
 
 mod tcp;

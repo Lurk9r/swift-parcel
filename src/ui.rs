@@ -7,6 +7,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
+use crate::tcp_inputs::{TcpInputs, settings_path};
 use anyhow::{Context, Result, ensure};
 use swiftparcel::{
     ConnectionKind, Mode, Phase, Session, Snapshot, TcpRole, code_mode, start_receive, start_send,
@@ -282,6 +283,8 @@ struct App {
     tab: Tab,
     tcp: bool,
     tcp_listen: Option<bool>,
+    tcp_inputs_path: Option<PathBuf>,
+    tcp_inputs: TcpInputs,
     ip_lookup: Option<oneshot::Receiver<Result<IpAddr>>>,
     public_ip_ready: bool,
     source: Option<PathBuf>,
@@ -339,10 +342,15 @@ impl App {
             [0; 4],
         )?;
         let copy_ip = button("IP 복사", COPY_PUBLIC_IP, [0; 4])?;
+        let tcp_inputs_path = settings_path();
+        let tcp_inputs = tcp_inputs_path
+            .as_deref()
+            .map(TcpInputs::load)
+            .unwrap_or_default();
         let address_label = label("상대 주소", [0; 4])?;
         let address = control(
             "EDIT",
-            "",
+            &tcp_inputs.address,
             ADDRESS,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
             [0; 4],
@@ -350,7 +358,9 @@ impl App {
         let port_label = label("대기 포트", [0; 4])?;
         let port = control(
             "EDIT",
-            "",
+            &tcp_inputs
+                .port
+                .map_or_else(String::new, |port| port.to_string()),
             PORT,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
             [0; 4],
@@ -439,6 +449,8 @@ impl App {
             tab: Tab::Send,
             tcp: false,
             tcp_listen: None,
+            tcp_inputs_path,
+            tcp_inputs,
             ip_lookup: None,
             public_ip_ready: false,
             source: None,
@@ -634,6 +646,9 @@ impl App {
     fn start(&mut self) {
         match self.open_session() {
             Ok(Some(session)) => {
+                if self.tcp {
+                    self.save_tcp_inputs();
+                }
                 if self.tab == Tab::Receive {
                     set_text(self.widgets.code, "");
                 }
@@ -761,7 +776,21 @@ impl App {
         }
     }
 
-    fn close(&self) {
+    fn save_tcp_inputs(&mut self) {
+        let Some(path) = &self.tcp_inputs_path else {
+            return;
+        };
+        let inputs = self.tcp_inputs.with_edits(
+            &edit_text(self.widgets.address),
+            &edit_text(self.widgets.port),
+        );
+        if inputs.save_changes(&self.tcp_inputs, path).is_ok() {
+            self.tcp_inputs = inputs;
+        }
+    }
+
+    fn close(&mut self) {
+        self.save_tcp_inputs();
         unsafe {
             DestroyWindow(self.hwnd);
         }
