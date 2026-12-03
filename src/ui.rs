@@ -63,6 +63,7 @@ const TCP_CONNECT: u16 = 113;
 const LOOKUP_PUBLIC_IP: u16 = 114;
 const COPY_PUBLIC_IP: u16 = 115;
 const AUTO_CLOSE: u16 = 116;
+const MUTE: u16 = 117;
 const CONNECTED_TONE: &[(u32, u32)] = &[(880, 135)];
 const FINISHED_TONE: &[(u32, u32)] = &[(659, 110), (784, 110), (1047, 200)];
 
@@ -180,6 +181,7 @@ fn options_menu() -> Result<HMENU> {
                 AUTO_CLOSE as usize,
                 w!("완료 후 자동 종료"),
             ) == 0
+            || AppendMenuW(options, MF_STRING, MUTE as usize, w!("음소거")) == 0
             || AppendMenuW(menu, MF_POPUP, options as usize, w!("옵션")) == 0
         {
             if !options.is_null() {
@@ -196,7 +198,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     match message {
         WM_COMMAND
             if (lp != 0 && (wp >> 16) as u16 == BN_CLICKED as u16)
-                || (lp == 0 && wp == AUTO_CLOSE as usize) =>
+                || (lp == 0 && (wp == AUTO_CLOSE as usize || wp == MUTE as usize)) =>
         {
             ACTIONS.with_borrow_mut(|queue| queue.push(Action::Button(wp as u16)));
             0
@@ -296,6 +298,7 @@ struct App {
     closing: bool,
     cancelling: bool,
     auto_close: bool,
+    muted: bool,
     close_after_sound: bool,
     connected_sound_played: bool,
     sound: Option<JoinHandle<()>>,
@@ -462,6 +465,7 @@ impl App {
             closing: false,
             cancelling: false,
             auto_close: false,
+            muted: false,
             close_after_sound: false,
             connected_sound_played: false,
             sound: None,
@@ -495,16 +499,17 @@ impl App {
 
     fn button(&mut self, id: u16) {
         match id {
-            AUTO_CLOSE => {
-                self.auto_close = !self.auto_close;
+            AUTO_CLOSE | MUTE => {
+                let enabled = if id == AUTO_CLOSE {
+                    &mut self.auto_close
+                } else {
+                    &mut self.muted
+                };
+                *enabled = !*enabled;
                 unsafe {
                     let options = GetSubMenu(GetMenu(self.hwnd), 0);
-                    let check = if self.auto_close {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
-                    CheckMenuItem(options, u32::from(AUTO_CLOSE), MF_BYCOMMAND | check);
+                    let check = if *enabled { MF_CHECKED } else { MF_UNCHECKED };
+                    CheckMenuItem(options, u32::from(id), MF_BYCOMMAND | check);
                 }
             }
             SEND_TAB if !self.busy() => self.switch(Tab::Send),
@@ -887,6 +892,9 @@ impl App {
     }
 
     fn play_tones(&mut self, notes: &'static [(u32, u32)]) {
+        if self.muted {
+            return;
+        }
         let previous = self.sound.take();
         self.sound = Some(self.runtime.spawn(async move {
             if let Some(previous) = previous {
@@ -1124,6 +1132,9 @@ impl App {
         set_text(w.route, &format!("연결 상태   {route}"));
         let status = match phase {
             _ if self.cancelling => "전송을 종료하고 있습니다…",
+            _ if self.close_after_sound && self.muted => {
+                "전송을 완료했습니다. 프로그램을 종료합니다."
+            }
             _ if self.close_after_sound => "전송을 완료했습니다. 완료음이 끝나면 종료합니다.",
             _ if awaiting_save => "저장 위치를 확인하고 있습니다…",
             _ if self.status.is_some() => self.status.as_deref().unwrap_or_default(),

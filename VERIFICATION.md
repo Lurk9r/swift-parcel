@@ -1,5 +1,10 @@
 # SwiftParcel 개발 및 검증 기록
 
+## 0.4.2 · 음소거 옵션
+
+- **옵션 → 음소거**로 열려 있는 창의 연결음과 완료 멜로디를 끌 수 있습니다.
+- `cargo test --locked --release` 22개가 통과했습니다. GUI와 스피커 출력은 시험 범위에서 제외했습니다. `dist/0.4.2`의 EXE와 ZIP은 SHA-256 목록과 일치했습니다.
+
 ## 0.4.1 · TCP 주소와 포트 기억
 
 - 상대 주소와 포트를 TCP 작업 시작 또는 정상 종료 시 `%LOCALAPPDATA%\SwiftParcel\tcp-inputs.json`에 기록하고, 다음 실행에서 읽어 입력란에 표시합니다.
