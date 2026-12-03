@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod folder_dialog;
+#[cfg(windows)]
 mod public_ip;
 #[cfg(windows)]
 mod ui;

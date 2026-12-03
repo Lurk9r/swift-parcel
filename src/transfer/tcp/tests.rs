@@ -90,6 +90,77 @@ async fn file_sender_can_connect_to_listening_receiver() {
 }
 
 #[tokio::test]
+async fn preselected_folder_starts_receiving_with_original_filename() {
+    let dirs = files();
+    let folder = dirs.path().join("받을 폴더");
+    std::fs::create_dir(&folder).unwrap();
+    let name = "회의 자료 01.zip";
+    let source = dirs.path().join(name);
+    let saved = folder.join(name);
+    let bytes = b"file contents";
+    std::fs::write(&source, bytes).unwrap();
+    let runtime = Handle::current();
+
+    // The receiver can host or dial the TCP connection with the same preselected folder.
+    for receiver_listens in [true, false] {
+        let port = tcp_port();
+        let connect = TcpRole::Connect {
+            address: LOOPBACK.into(),
+            port,
+        };
+        let (send_role, receive_role) = if receiver_listens {
+            (connect, TcpRole::Listen(port))
+        } else {
+            (TcpRole::Listen(port), connect)
+        };
+        let mut sender = start_tcp_send_with_role(&runtime, source.clone(), send_role).unwrap();
+        let ticket = code(&mut sender).await;
+        let mut receiver =
+            start_tcp_receive_in_folder(&runtime, receive_role, &ticket, folder.clone()).unwrap();
+        assert!(!receiver.can_approve());
+        if receiver_listens {
+            assert_eq!(
+                until(&mut receiver, |s| s.phase == Phase::WaitingForPeer)
+                    .await
+                    .phase,
+                Phase::WaitingForPeer
+            );
+            assert!(sender.connect_now());
+        }
+        let result = terminal(&mut receiver).await;
+        assert_eq!(result.phase, Phase::Finished);
+        assert_eq!(terminal(&mut sender).await.phase, Phase::Finished);
+        assert_eq!(result.destination.as_deref(), Some(saved.as_path()));
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        assert_no_parts(&folder);
+        std::fs::remove_file(&saved).unwrap();
+    }
+
+    std::fs::write(&saved, b"keep this file").unwrap();
+    let port = tcp_port();
+    let mut sender = start_tcp_send(&runtime, source, port).unwrap();
+    let ticket = code(&mut sender).await;
+    let mut receiver = start_tcp_receive_in_folder(
+        &runtime,
+        TcpRole::Connect {
+            address: LOOPBACK.into(),
+            port,
+        },
+        &ticket,
+        folder.clone(),
+    )
+    .unwrap();
+    assert!(
+        matches!(terminal(&mut receiver).await.phase, Phase::Failed(message) if message.contains("이미 있습니다"))
+    );
+    let failed = terminal(&mut sender).await;
+    assert!(matches!(failed.phase, Phase::Failed(_)));
+    assert_eq!(failed.bytes, 0);
+    assert_eq!(std::fs::read(saved).unwrap(), b"keep this file");
+    assert_no_parts(&folder);
+}
+
+#[tokio::test]
 async fn reverse_connection_rejects_wrong_pin_and_token() {
     let dir = files();
     let source = dir.path().join("source.zip");

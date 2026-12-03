@@ -141,19 +141,42 @@ pub fn start_tcp_receive(
 }
 
 pub fn start_tcp_receive_with_role(runtime: &Handle, role: TcpRole, code: &str) -> Result<Session> {
+    let (approval, choice) = oneshot::channel();
+    let mut session = launch_receiver(runtime, role, code, ReceiveTarget::Prompt(choice))?;
+    session.destination = Some(approval);
+    Ok(session)
+}
+
+pub fn start_tcp_receive_in_folder(
+    runtime: &Handle,
+    role: TcpRole,
+    code: &str,
+    folder: PathBuf,
+) -> Result<Session> {
+    launch_receiver(runtime, role, code, ReceiveTarget::Folder(folder))
+}
+
+enum ReceiveTarget {
+    Prompt(oneshot::Receiver<Option<PathBuf>>),
+    Folder(PathBuf),
+}
+
+fn launch_receiver(
+    runtime: &Handle,
+    role: TcpRole,
+    code: &str,
+    target: ReceiveTarget,
+) -> Result<Session> {
     let role = role.validate()?;
     let ticket = TcpTicket::decode(code)?;
-    let (approval, destination) = oneshot::channel();
-    let mut session = launch_session(runtime, move |tx, stop| async move {
+    let (session, _) = launch_session(runtime, move |tx, stop| async move {
         let committed = AtomicBool::new(false);
-        let control = ReceiveControl { destination, cancellation: stop.clone() };
         tokio::select! {
             biased;
-            result = receive(role, ticket, control, &committed, &tx) => result,
+            result = receive(role, ticket, target, &stop, &committed, &tx) => result,
             _ = stop.cancelled() => Ok(if committed.load(Ordering::Relaxed) { End::Finished } else { End::Cancelled }),
         }
-    }).0;
-    session.destination = Some(approval);
+    });
     Ok(session)
 }
 
@@ -548,10 +571,17 @@ async fn prove_receiver(
 async fn receive(
     role: TcpRole,
     ticket: TcpTicket,
-    control: ReceiveControl,
+    target: ReceiveTarget,
+    cancellation: &CancellationToken,
     committed: &AtomicBool,
     tx: &watch::Sender<Snapshot>,
 ) -> Result<End> {
+    if let ReceiveTarget::Folder(path) = &target {
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .context("선택한 저장 폴더를 열 수 없습니다.")?;
+        ensure!(metadata.is_dir(), "파일을 저장할 폴더를 선택하세요.");
+    }
     let tls = client_tls(ticket.fingerprint)?;
     let mut stream = match role {
         TcpRole::Listen(port) => {
@@ -570,19 +600,22 @@ async fn receive(
             prove_receiver(verify_sender(socket, &tls).await?, &ticket.token).await?
         }
     };
+    tx.send_modify(|s| s.kind = ConnectionKind::TcpDirect);
     let offer = timeout(IO_TIMEOUT, read_offer(&mut stream))
         .await
         .context("파일 정보를 받는 시간이 지났습니다.")?
         .context("올바른 파일 정보를 받지 못했습니다.")?;
-    tx.send_modify(|s| {
-        s.kind = ConnectionKind::TcpDirect;
-        s.offer = Some(offer.clone());
-        s.phase = Phase::ChooseDestination;
-    });
-    let chosen = tokio::select! {
-        _ = read_byte(&mut stream) => bail!("저장 위치를 선택하기 전에 TCP 연결이 종료되었거나 예상하지 않은 데이터를 받았습니다."),
-        chosen = timeout(APPROVAL, control.destination) => chosen.context("저장 위치 선택 시간이 지났습니다.")?
-            .context("수신이 취소되었습니다.")?,
+    tx.send_modify(|s| s.offer = Some(offer.clone()));
+    let chosen = match target {
+        ReceiveTarget::Folder(folder) => Some(folder.join(&offer.name)),
+        ReceiveTarget::Prompt(choice) => {
+            tx.send_modify(|s| s.phase = Phase::ChooseDestination);
+            tokio::select! {
+                _ = read_byte(&mut stream) => bail!("저장 위치를 선택하기 전에 TCP 연결이 종료되었거나 예상하지 않은 데이터를 받았습니다."),
+                chosen = timeout(APPROVAL, choice) => chosen.context("저장 위치 선택 시간이 지났습니다.")?
+                    .context("수신이 취소되었습니다.")?,
+            }
+        }
     };
     let Some(chosen) = chosen else {
         let _ = timeout(HANDSHAKE, async {
@@ -593,13 +626,16 @@ async fn receive(
         return Ok(End::Cancelled);
     };
     let mut destination = PendingFile::open(chosen, offer.size, tx)?;
+    if cancellation.is_cancelled() {
+        return Ok(End::Cancelled);
+    }
     network_io(async {
         stream.write_all(&[APPROVE]).await?;
         stream.flush().await
     })
     .await?;
     receive_payload(&mut stream, &mut destination.file, offer.size, tx).await?;
-    if control.cancellation.is_cancelled() {
+    if cancellation.is_cancelled() {
         return Ok(End::Cancelled);
     }
     destination.publish(committed)?;

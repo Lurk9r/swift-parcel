@@ -10,18 +10,19 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use swiftparcel::{
     ConnectionKind, Mode, Phase, Session, Snapshot, TcpRole, code_mode, start_receive, start_send,
-    start_tcp_receive_with_role, start_tcp_send_with_role,
+    start_tcp_receive_in_folder, start_tcp_send_with_role,
 };
-use tokio::{runtime::Runtime, sync::oneshot};
+use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
 use windows_sys::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
             COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-            DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColor, GetSysColorBrush, HDC, HFONT,
-            SetBkColor, SetTextColor, UpdateWindow,
+            DeleteObject, FW_NORMAL, GetSysColor, GetSysColorBrush, HDC, HFONT, SetBkColor,
+            SetTextColor, UpdateWindow,
         },
         System::{
+            Diagnostics::Debug::Beep,
             LibraryLoader::GetModuleHandleW,
             SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX, SS_PATHELLIPSIS},
         },
@@ -60,6 +61,9 @@ const TCP_LISTEN: u16 = 112;
 const TCP_CONNECT: u16 = 113;
 const LOOKUP_PUBLIC_IP: u16 = 114;
 const COPY_PUBLIC_IP: u16 = 115;
+const AUTO_CLOSE: u16 = 116;
+const CONNECTED_TONE: &[(u32, u32)] = &[(880, 135)];
+const FINISHED_TONE: &[(u32, u32)] = &[(659, 110), (784, 110), (1047, 200)];
 
 enum Action {
     Button(u16),
@@ -112,9 +116,10 @@ pub fn run() -> Result<()> {
             left: 0,
             top: 0,
             right: scale(680, dpi),
-            bottom: scale(609, dpi),
+            bottom: scale(423, dpi),
         };
-        AdjustWindowRectEx(&mut rect, style, 0, WS_EX_CONTROLPARENT);
+        let menu = options_menu()?;
+        AdjustWindowRectEx(&mut rect, style, 1, WS_EX_CONTROLPARENT);
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             class_name,
@@ -125,12 +130,16 @@ pub fn run() -> Result<()> {
             rect.right - rect.left,
             rect.bottom - rect.top,
             null_mut(),
-            null_mut(),
+            menu,
             instance,
             null(),
         );
-        ensure!(!hwnd.is_null(), "프로그램 창을 열 수 없습니다.");
+        if hwnd.is_null() {
+            DestroyMenu(menu);
+            anyhow::bail!("프로그램 창을 열 수 없습니다.");
+        }
         let mut app = App::new(hwnd, instance, dpi, runtime)?;
+        app.layout();
         app.render();
         ensure!(
             SetTimer(hwnd, 1, 150, None) != 0,
@@ -158,9 +167,36 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+fn options_menu() -> Result<HMENU> {
+    unsafe {
+        let menu = CreateMenu();
+        ensure!(!menu.is_null(), "옵션 메뉴를 만들 수 없습니다.");
+        let options = CreatePopupMenu();
+        if options.is_null()
+            || AppendMenuW(
+                options,
+                MF_STRING,
+                AUTO_CLOSE as usize,
+                w!("완료 후 자동 종료"),
+            ) == 0
+            || AppendMenuW(menu, MF_POPUP, options as usize, w!("옵션")) == 0
+        {
+            if !options.is_null() {
+                DestroyMenu(options);
+            }
+            DestroyMenu(menu);
+            anyhow::bail!("옵션 메뉴를 만들 수 없습니다.");
+        }
+        Ok(menu)
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
-        WM_COMMAND if lp != 0 && (wp >> 16) as u16 == BN_CLICKED as u16 => {
+        WM_COMMAND
+            if (lp != 0 && (wp >> 16) as u16 == BN_CLICKED as u16)
+                || (lp == 0 && wp == AUTO_CLOSE as usize) =>
+        {
             ACTIONS.with_borrow_mut(|queue| queue.push(Action::Button(wp as u16)));
             0
         }
@@ -240,7 +276,7 @@ struct Widgets {
 struct App {
     hwnd: HWND,
     dpi: i32,
-    fonts: [HFONT; 2],
+    font: HFONT,
     widgets: Widgets,
     runtime: Runtime,
     tab: Tab,
@@ -249,124 +285,117 @@ struct App {
     ip_lookup: Option<oneshot::Receiver<Result<IpAddr>>>,
     public_ip_ready: bool,
     source: Option<PathBuf>,
+    receive_folder: Option<PathBuf>,
     session: Option<Session>,
     state: Option<Snapshot>,
     status: Option<String>,
     displayed_code: Option<String>,
     closing: bool,
     cancelling: bool,
+    auto_close: bool,
+    close_after_sound: bool,
+    connected_sound_played: bool,
+    sound: Option<JoinHandle<()>>,
 }
 
 impl App {
     fn new(hwnd: HWND, instance: HINSTANCE, dpi: i32, runtime: Runtime) -> Result<Self> {
-        let fonts = [font(dpi, 15, FW_NORMAL), font(dpi, 30, FW_SEMIBOLD)];
+        let font = font(dpi);
         let control = |class: &str, text: &str, id, extra, rect: [i32; 4]| {
-            widget(hwnd, instance, dpi, class, text, id, extra, rect, fonts[0])
+            widget(hwnd, instance, dpi, class, text, id, extra, rect, font)
         };
         let button =
             |text, id, rect| control("BUTTON", text, id, WS_TABSTOP | BS_PUSHBUTTON as u32, rect);
         let label = |text, rect| control("STATIC", text, 0, SS_NOPREFIX, rect);
-        let heading = label("SwiftParcel", [28, 19, 300, 42])?;
-        message(heading, WM_SETFONT, fonts[1] as usize, 1);
-        label(
-            concat!("버전 ", env!("CARGO_PKG_VERSION")),
-            [550, 33, 102, 27],
-        )?;
-        let send = button("파일 보내기", SEND_TAB, [28, 75, 148, 36])?;
-        let receive = button("파일 받기", RECEIVE_TAB, [186, 75, 148, 36])?;
+        let send = button("파일 보내기", SEND_TAB, [20, 12, 120, 32])?;
+        let receive = button("파일 받기", RECEIVE_TAB, [148, 12, 120, 32])?;
         let tcp = control(
             "BUTTON",
             "TCP 직접 연결",
             TCP,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            [385, 75, 267, 36],
+            [300, 12, 220, 32],
         )?;
-        let source = control(
-            "STATIC",
-            "보낼 파일 하나를 이 창에 놓으세요.",
-            0,
-            SS_NOPREFIX | SS_PATHELLIPSIS,
-            [28, 131, 462, 32],
-        )?;
-        let pick = button("파일 선택…", PICK, [516, 124, 136, 34])?;
         let tcp_listen = control(
             "BUTTON",
             "연결 대기",
             TCP_LISTEN,
             WS_TABSTOP | BS_RADIOBUTTON as u32,
-            [28, 167, 112, 32],
+            [0; 4],
         )?;
         let tcp_connect = control(
             "BUTTON",
             "상대에게 접속",
             TCP_CONNECT,
             WS_TABSTOP | BS_RADIOBUTTON as u32,
-            [146, 167, 137, 32],
+            [0; 4],
         )?;
+        let lookup_ip = button("내 외부 IP 보기", LOOKUP_PUBLIC_IP, [0; 4])?;
         let public_ip = control(
             "EDIT",
             "",
             0,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
-            [289, 167, 150, 32],
+            [0; 4],
         )?;
-        let lookup_ip = button("내 외부 IP 보기", LOOKUP_PUBLIC_IP, [446, 167, 139, 32])?;
-        let copy_ip = button("IP 복사", COPY_PUBLIC_IP, [592, 167, 60, 32])?;
-        let address_label = label("상대 주소", [28, 136, 76, 24])?;
+        let copy_ip = button("IP 복사", COPY_PUBLIC_IP, [0; 4])?;
+        let address_label = label("상대 주소", [0; 4])?;
         let address = control(
             "EDIT",
             "",
             ADDRESS,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-            [107, 130, 347, 32],
+            [0; 4],
         )?;
-        let port_label = label("대기 포트", [28, 174, 72, 24])?;
+        let port_label = label("대기 포트", [0; 4])?;
         let port = control(
             "EDIT",
             "",
             PORT,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
-            [107, 166, 107, 34],
+            [0; 4],
         )?;
+        let source = control("STATIC", "", 0, SS_NOPREFIX | SS_PATHELLIPSIS, [0; 4])?;
+        let pick = button("파일 선택…", PICK, [0; 4])?;
         let relay = control(
             "BUTTON",
             "직접 연결이 어려우면 암호화된 중계 전송 허용",
             RELAY,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            [28, 168, 472, 32],
+            [20, 91, 592, 32],
         )?;
-        let start = button("연결코드 생성", START, [476, 166, 176, 34])?;
-        let code_label = label("연결코드", [28, 214, 430, 24])?;
+        let code_label = label("연결코드", [0; 4])?;
         let code = control(
             "EDIT",
             "",
             0,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-            [28, 242, 486, 33],
+            [0; 4],
         )?;
-        let clipboard = button("복사", CLIPBOARD, [526, 242, 126, 33])?;
+        let clipboard = button("복사", CLIPBOARD, [0; 4])?;
         let file = control(
             "STATIC",
             "",
             0,
             SS_NOPREFIX | SS_ENDELLIPSIS,
-            [28, 336, 405, 26],
+            [20, 218, 422, 26],
         )?;
-        let file_size = label("", [438, 336, 214, 26])?;
+        let file_size = label("", [468, 218, 192, 26])?;
         let destination = control(
             "STATIC",
             "",
             0,
             SS_NOPREFIX | SS_PATHELLIPSIS,
-            [28, 369, 400, 26],
+            [20, 150, 390, 26],
         )?;
-        let save = button("저장 위치 선택 및 수신…", SAVE, [438, 364, 214, 33])?;
-        let progress = control("msctls_progress32", "", 0, 0, [28, 409, 624, 17])?;
-        let bytes = label("", [28, 437, 624, 24])?;
-        let rates = label("", [28, 467, 624, 26])?;
-        let route = label("", [28, 504, 624, 25])?;
-        let status = label("", [28, 539, 487, 57])?;
-        let cancel = button("전송 취소", CANCEL, [526, 537, 126, 34])?;
+        let save = button("저장 위치 선택 및 수신…", SAVE, [430, 145, 230, 33])?;
+        let progress = control("msctls_progress32", "", 0, 0, [20, 251, 640, 17])?;
+        let bytes = label("", [20, 279, 640, 24])?;
+        let rates = label("", [20, 304, 640, 24])?;
+        let route = label("", [20, 331, 640, 25])?;
+        let status = label("", [20, 366, 418, 53])?;
+        let start = button("연결코드 생성", START, [450, 372, 125, 34])?;
+        let cancel = button("전송 취소", CANCEL, [583, 372, 77, 34])?;
         message(code, EM_LIMITTEXT, 4096, 0);
         message(address, EM_LIMITTEXT, 255, 0);
         message(port, EM_LIMITTEXT, 5, 0);
@@ -374,7 +403,7 @@ impl App {
         Ok(Self {
             hwnd,
             dpi,
-            fonts,
+            font,
             widgets: Widgets {
                 send,
                 receive,
@@ -413,12 +442,17 @@ impl App {
             ip_lookup: None,
             public_ip_ready: false,
             source: None,
+            receive_folder: None,
             session: None,
             state: None,
             status: None,
             displayed_code: None,
             closing: false,
             cancelling: false,
+            auto_close: false,
+            close_after_sound: false,
+            connected_sound_played: false,
+            sound: None,
         })
     }
 
@@ -427,7 +461,7 @@ impl App {
     }
 
     fn listening(&self) -> bool {
-        self.tcp_listen.unwrap_or(self.tab == Tab::Send)
+        self.tcp_listen.unwrap_or(self.tab == Tab::Receive)
     }
 
     fn action(&mut self, action: Action) {
@@ -440,7 +474,7 @@ impl App {
                     self.close();
                 }
             }
-            _ if self.closing => (),
+            _ if self.closing || self.close_after_sound => (),
             Action::Drop(path) if self.tab == Tab::Send && !self.busy() => self.select(path),
             Action::Button(id) => self.button(id),
             _ => (),
@@ -449,6 +483,18 @@ impl App {
 
     fn button(&mut self, id: u16) {
         match id {
+            AUTO_CLOSE => {
+                self.auto_close = !self.auto_close;
+                unsafe {
+                    let options = GetSubMenu(GetMenu(self.hwnd), 0);
+                    let check = if self.auto_close {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                    CheckMenuItem(options, u32::from(AUTO_CLOSE), MF_BYCOMMAND | check);
+                }
+            }
             SEND_TAB if !self.busy() => self.switch(Tab::Send),
             RECEIVE_TAB if !self.busy() => self.switch(Tab::Receive),
             TCP if !self.busy() => {
@@ -474,6 +520,16 @@ impl App {
             }
             PICK if self.tab == Tab::Send && !self.busy() => match file_dialog(self.hwnd, None) {
                 Ok(Some(path)) => self.select(path),
+                Err(err) => self.set_status(err.to_string()),
+                _ => (),
+            },
+            PICK if self.tcp && !self.busy() => match crate::folder_dialog::choose(self.hwnd) {
+                Ok(Some(path)) => {
+                    self.receive_folder = Some(path);
+                    self.state = None;
+                    self.status = None;
+                    self.render();
+                }
                 Err(err) => self.set_status(err.to_string()),
                 _ => (),
             },
@@ -503,19 +559,9 @@ impl App {
                 message(self.widgets.code, WM_PASTE, 0, 0);
             }
             SAVE if !self.cancelling => self.save(),
-            CANCEL if self.busy() => {
-                if self.tcp
-                    && matches!(
-                        self.state.as_ref().map(|s| &s.phase),
-                        Some(Phase::ChooseDestination)
-                    )
-                    && self.session.as_mut().is_some_and(Session::reject)
-                {
-                    self.cancelling = true;
-                    self.render();
-                } else {
-                    self.cancel();
-                }
+            CANCEL if self.busy() => self.cancel(),
+            CANCEL if matches!(self.state.as_ref().map(|s| &s.phase), Some(Phase::Finished)) => {
+                self.close()
             }
             _ => (),
         }
@@ -531,10 +577,10 @@ impl App {
         self.render();
         if tab == Tab::Receive {
             unsafe {
-                SetFocus(if self.tcp && !self.listening() {
-                    self.widgets.address
-                } else {
-                    self.widgets.code
+                SetFocus(match (self.tcp, self.listening()) {
+                    (true, true) => self.widgets.port,
+                    (true, false) => self.widgets.address,
+                    _ => self.widgets.code,
                 });
             }
         }
@@ -542,34 +588,36 @@ impl App {
 
     fn layout(&self) {
         let w = &self.widgets;
-        let (label_y, code_y, start_y, role_y, address_y) = match (self.tab, self.tcp) {
-            (Tab::Send, false) => (214, 242, 166, 0, 0),
-            (Tab::Receive, false) => (130, 158, 206, 0, 0),
-            (Tab::Send, true) => (257, 281, 242, 167, 205),
-            (Tab::Receive, true) => (214, 239, 285, 123, 167),
+        let (selection_y, code_y, file_y) = match (self.tcp, self.tab) {
+            (true, _) => (132, 172, 218),
+            (false, Tab::Send) => (52, 132, 218),
+            (false, Tab::Receive) => (52, 52, 110),
         };
-        let (port_label_x, port_x) = if self.listening() {
-            (28, 107)
+        let (port_label_x, port_label_width, port_x) = if self.listening() {
+            (20, 74, 101)
         } else {
-            (469, 545)
+            (490, 55, 552)
         };
-        move_widget(w.code_label, self.dpi, [28, label_y, 430, 24]);
-        move_widget(w.code, self.dpi, [28, code_y, 486, 33]);
-        move_widget(w.clipboard, self.dpi, [526, code_y, 126, 33]);
-        move_widget(w.start, self.dpi, [476, start_y, 176, 34]);
-        move_widget(w.tcp_listen, self.dpi, [28, role_y, 112, 32]);
-        move_widget(w.tcp_connect, self.dpi, [146, role_y, 137, 32]);
-        move_widget(w.public_ip, self.dpi, [289, role_y, 150, 32]);
-        move_widget(w.lookup_ip, self.dpi, [446, role_y, 139, 32]);
-        move_widget(w.copy_ip, self.dpi, [592, role_y, 60, 32]);
-        move_widget(w.address_label, self.dpi, [28, address_y + 6, 76, 24]);
-        move_widget(w.address, self.dpi, [107, address_y, 347, 32]);
+        move_widget(w.source, self.dpi, [20, selection_y + 6, 496, 24]);
+        move_widget(w.pick, self.dpi, [528, selection_y, 132, 32]);
+        move_widget(w.code_label, self.dpi, [20, code_y + 6, 126, 24]);
+        move_widget(w.code, self.dpi, [150, code_y, 366, 32]);
+        move_widget(w.clipboard, self.dpi, [528, code_y, 132, 32]);
+        move_widget(w.file, self.dpi, [20, file_y, 422, 26]);
+        move_widget(w.file_size, self.dpi, [468, file_y, 192, 26]);
+        move_widget(w.tcp_listen, self.dpi, [20, 52, 112, 32]);
+        move_widget(w.tcp_connect, self.dpi, [138, 52, 137, 32]);
+        move_widget(w.lookup_ip, self.dpi, [293, 52, 132, 32]);
+        move_widget(w.public_ip, self.dpi, [432, 52, 155, 32]);
+        move_widget(w.copy_ip, self.dpi, [594, 52, 66, 32]);
+        move_widget(w.address_label, self.dpi, [20, 98, 76, 24]);
+        move_widget(w.address, self.dpi, [101, 92, 371, 32]);
         move_widget(
             w.port_label,
             self.dpi,
-            [port_label_x, address_y + 6, 74, 24],
+            [port_label_x, 98, port_label_width, 24],
         );
-        move_widget(w.port, self.dpi, [port_x, address_y, 107, 32]);
+        move_widget(w.port, self.dpi, [port_x, 92, 108, 32]);
     }
 
     fn select(&mut self, path: PathBuf) {
@@ -593,6 +641,7 @@ impl App {
                 self.session = Some(session);
                 self.status = None;
                 self.cancelling = false;
+                self.connected_sound_played = false;
                 self.render();
             }
             Ok(None) => (),
@@ -621,10 +670,15 @@ impl App {
                     .clone()
                     .map(|source| start_tcp_send_with_role(handle, source, role))
                     .transpose(),
-                Tab::Receive => {
-                    start_tcp_receive_with_role(handle, role, &edit_text(self.widgets.code))
-                        .map(Some)
-                }
+                Tab::Receive => start_tcp_receive_in_folder(
+                    handle,
+                    role,
+                    &edit_text(self.widgets.code),
+                    self.receive_folder
+                        .clone()
+                        .context("먼저 받을 폴더를 선택하세요.")?,
+                )
+                .map(Some),
             };
         }
         let session = match self.tab {
@@ -753,6 +807,12 @@ impl App {
     }
 
     fn poll(&mut self) {
+        if self.close_after_sound {
+            if self.sound.as_ref().is_none_or(JoinHandle::is_finished) {
+                self.close();
+            }
+            return;
+        }
         self.poll_public_ip();
         let Some(session) = &mut self.session else {
             return;
@@ -774,9 +834,42 @@ impl App {
                 return;
             }
         }
+        let finished = snapshot.phase == Phase::Finished;
+        let authenticated = snapshot.kind == ConnectionKind::TcpDirect
+            || (snapshot.kind != ConnectionKind::Checking
+                && matches!(
+                    snapshot.phase,
+                    Phase::WaitingForApproval
+                        | Phase::ChooseDestination
+                        | Phase::Transferring
+                        | Phase::Verifying
+                ));
+        if !self.connected_sound_played && (authenticated || finished) {
+            self.connected_sound_played = true;
+            self.play_tones(CONNECTED_TONE);
+        }
+        if finished {
+            self.play_tones(FINISHED_TONE);
+            self.close_after_sound = self.auto_close;
+        }
         self.status = None;
         self.state = Some(snapshot);
         self.render();
+    }
+
+    fn play_tones(&mut self, notes: &'static [(u32, u32)]) {
+        let previous = self.sound.take();
+        self.sound = Some(self.runtime.spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                for &(frequency, duration) in notes {
+                    unsafe { Beep(frequency, duration) };
+                }
+            })
+            .await;
+        }));
     }
 
     fn set_status(&mut self, value: String) {
@@ -787,15 +880,25 @@ impl App {
     fn render(&mut self) {
         let w = &self.widgets;
         let sending = self.tab == Tab::Send;
-        let busy = self.busy();
+        let tcp_receive = self.tcp && !sending;
+        let busy = self.busy() || self.close_after_sound;
         let snapshot = self.state.as_ref();
         let phase = snapshot.map(|s| &s.phase);
+        let finished = matches!(phase, Some(Phase::Finished));
         let kind = snapshot.map_or(ConnectionKind::Checking, |s| s.kind);
         let listening = self.listening();
         let waiting_to_connect = matches!(phase, Some(Phase::WaitingToConnect));
         for widget in [w.source, w.pick] {
-            visible(widget, sending);
+            visible(widget, sending || tcp_receive);
         }
+        set_text(
+            w.pick,
+            if tcp_receive {
+                "받을 폴더 선택…"
+            } else {
+                "파일 선택…"
+            },
+        );
         visible(w.relay, sending && !self.tcp);
         for widget in [w.address_label, w.address] {
             visible(widget, self.tcp && !listening);
@@ -819,7 +922,10 @@ impl App {
         enable(w.tcp, !busy);
         enable(w.tcp_listen, !busy);
         enable(w.tcp_connect, !busy);
-        enable(w.lookup_ip, self.ip_lookup.is_none());
+        enable(
+            w.lookup_ip,
+            self.ip_lookup.is_none() && !self.close_after_sound,
+        );
         enable(w.public_ip, self.public_ip_ready);
         enable(w.copy_ip, self.public_ip_ready);
         enable(w.address, !busy);
@@ -828,12 +934,17 @@ impl App {
         enable(w.relay, !busy);
         enable(
             w.start,
-            (!busy && (!sending || self.source.is_some()))
+            (!busy
+                && (!sending || self.source.is_some())
+                && (!tcp_receive || self.receive_folder.is_some()))
                 || (waiting_to_connect
                     && !self.cancelling
                     && self.session.as_ref().is_some_and(Session::can_connect)),
         );
-        enable(w.cancel, busy && !self.cancelling);
+        enable(
+            w.cancel,
+            !self.close_after_sound && (finished || (busy && !self.cancelling)),
+        );
         enable(w.code, !self.cancelling);
         message(w.code, EM_SETREADONLY, usize::from(sending || busy), 0);
         unsafe {
@@ -860,7 +971,7 @@ impl App {
         set_text(
             w.code_label,
             if sending {
-                "일회용 연결코드 · 10분간 유효"
+                "일회용 연결코드"
             } else {
                 "받은 연결코드"
             },
@@ -878,6 +989,12 @@ impl App {
                 set_text(w.code, code.unwrap_or_default());
                 self.displayed_code = code.map(str::to_owned);
             }
+        } else if tcp_receive {
+            let folder = self.receive_folder.as_ref().map_or_else(
+                || "받을 폴더를 선택하세요.".to_owned(),
+                |path| format!("받을 폴더   {}", path.display()),
+            );
+            set_text(w.source, &folder);
         }
         enable(
             w.clipboard,
@@ -887,16 +1004,10 @@ impl App {
                 !busy
             },
         );
-        let can_save = matches!(phase, Some(Phase::ChooseDestination)) && !self.cancelling;
+        let can_save =
+            !self.tcp && matches!(phase, Some(Phase::ChooseDestination)) && !self.cancelling;
         let awaiting_save = can_save && !self.session.as_ref().is_some_and(Session::can_approve);
-        set_text(
-            w.cancel,
-            if self.tcp && can_save && !awaiting_save {
-                "수신 거절"
-            } else {
-                "전송 취소"
-            },
-        );
+        set_text(w.cancel, if finished { "닫기" } else { "전송 취소" });
         visible(w.save, can_save);
         enable(w.save, can_save && !awaiting_save);
         set_text(
@@ -918,7 +1029,9 @@ impl App {
                 .map(|f| format!("크기   {} B", f.size))
                 .unwrap_or_default(),
         );
-        if let Some(path) = snapshot.and_then(|s| s.destination.as_ref()) {
+        if tcp_receive || sending {
+            visible(w.destination, false);
+        } else if let Some(path) = snapshot.and_then(|s| s.destination.as_ref()) {
             set_text(w.destination, &format!("저장 위치   {}", path.display()));
             visible(w.destination, true);
         } else {
@@ -982,8 +1095,12 @@ impl App {
         set_text(w.route, &format!("연결 상태   {route}"));
         let status = match phase {
             _ if self.cancelling => "전송을 종료하고 있습니다…",
+            _ if self.close_after_sound => "전송을 완료했습니다. 완료음이 끝나면 종료합니다.",
             _ if awaiting_save => "저장 위치를 확인하고 있습니다…",
             _ if self.status.is_some() => self.status.as_deref().unwrap_or_default(),
+            Some(Phase::Connecting) if kind == ConnectionKind::TcpDirect => {
+                "파일 정보를 확인하고 있습니다…"
+            }
             Some(Phase::Connecting) => "연결을 준비하고 있습니다…",
             Some(Phase::WaitingForPeer) if !sending => {
                 "송신자에게 대기를 시작했다고 알리세요. TCP 접속을 기다리고 있습니다."
@@ -994,6 +1111,7 @@ impl App {
             Some(Phase::WaitingToConnect) => {
                 "수신자에게 코드를 전달하세요. 수신자가 대기를 시작하면 연결하기를 누르세요."
             }
+            Some(Phase::WaitingForApproval) if self.tcp => "수신 측에서 저장을 준비하고 있습니다.",
             Some(Phase::WaitingForApproval) => {
                 "수신자가 파일 저장을 승인할 때까지 기다리고 있습니다."
             }
@@ -1026,6 +1144,9 @@ impl App {
             Some(Phase::Failed(error)) => error,
             None if sending && self.source.is_some() => "연결코드를 만들어 수신자에게 전달하세요.",
             None if sending => "파일을 선택하거나 이 창에 끌어 놓으세요.",
+            None if tcp_receive && self.receive_folder.is_none() => {
+                "연결 전에 받을 폴더를 선택하세요."
+            }
             None if self.tcp && listening => {
                 "대기 포트와 TCP 연결코드를 입력한 뒤 대기 시작을 누르세요."
             }
@@ -1039,11 +1160,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.session.take();
-        for font in self.fonts {
-            unsafe {
-                DeleteObject(font);
-            }
-        }
+        unsafe { DeleteObject(self.font) };
     }
 }
 
@@ -1058,14 +1175,14 @@ fn move_widget(hwnd: HWND, dpi: i32, rect: [i32; 4]) {
     }
 }
 
-fn font(dpi: i32, size: i32, weight: u32) -> HFONT {
+fn font(dpi: i32) -> HFONT {
     unsafe {
         CreateFontW(
-            -scale(size, dpi),
+            -scale(15, dpi),
             0,
             0,
             0,
-            weight as i32,
+            FW_NORMAL as i32,
             0,
             0,
             0,
