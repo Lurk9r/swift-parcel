@@ -1,5 +1,11 @@
 # SwiftParcel 개발 및 검증 기록
 
+## 0.3.1 · 외부 IP 조회
+
+- TCP 화면의 **내 외부 IP 보기**에서만 ipify HTTPS 조회를 시작합니다. IPv4 조회가 실패하면 IPv4·IPv6 공용 주소로 다시 시도합니다. 결과를 IP 주소로 파싱해 표시하며 **IP 복사**로 주소만 복사할 수 있습니다.
+- Windows에서 `cargo test --locked --release` 19개와 실제 HTTPS 조회 `cargo test --locked --release public_ip::tests::external_ip_lookup -- --exact --ignored`가 통과했습니다. 조회 시험 결과에 실제 주소는 출력하지 않았습니다.
+- `scripts/package.ps1 -Offline -OutputDirectory 'dist/0.3.1'`으로 생성한 EXE와 ZIP의 SHA-256이 체크섬 목록과 일치했습니다.
+
 ## 0.3.0 · TCP 대기·접속 역할 선택
 
 - **TCP 역할.** 파일을 보내는 쪽과 받는 쪽 모두 **연결 대기** 또는 **상대에게 접속**을 선택할 수 있습니다. 송신자가 접속하는 경우 코드를 먼저 발급하고, 수신자가 대기를 시작한 뒤 송신자가 연결합니다. 양쪽 방향의 사용 절차는 [README.md](README.md#tcp-직접-연결)에 있습니다.

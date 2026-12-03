@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     ffi::{OsStr, OsString},
+    net::IpAddr,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -11,7 +12,7 @@ use swiftparcel::{
     ConnectionKind, Mode, Phase, Session, Snapshot, TcpRole, code_mode, start_receive, start_send,
     start_tcp_receive_with_role, start_tcp_send_with_role,
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::oneshot};
 use windows_sys::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -57,6 +58,8 @@ const ADDRESS: u16 = 110;
 const PORT: u16 = 111;
 const TCP_LISTEN: u16 = 112;
 const TCP_CONNECT: u16 = 113;
+const LOOKUP_PUBLIC_IP: u16 = 114;
+const COPY_PUBLIC_IP: u16 = 115;
 
 enum Action {
     Button(u16),
@@ -210,6 +213,9 @@ struct Widgets {
     tcp: HWND,
     tcp_listen: HWND,
     tcp_connect: HWND,
+    public_ip: HWND,
+    lookup_ip: HWND,
+    copy_ip: HWND,
     address_label: HWND,
     address: HWND,
     port_label: HWND,
@@ -240,6 +246,8 @@ struct App {
     tab: Tab,
     tcp: bool,
     tcp_listen: Option<bool>,
+    ip_lookup: Option<oneshot::Receiver<Result<IpAddr>>>,
+    public_ip_ready: bool,
     source: Option<PathBuf>,
     session: Option<Session>,
     state: Option<Snapshot>,
@@ -286,15 +294,24 @@ impl App {
             "연결 대기",
             TCP_LISTEN,
             WS_TABSTOP | BS_RADIOBUTTON as u32,
-            [28, 167, 145, 32],
+            [28, 167, 112, 32],
         )?;
         let tcp_connect = control(
             "BUTTON",
             "상대에게 접속",
             TCP_CONNECT,
             WS_TABSTOP | BS_RADIOBUTTON as u32,
-            [182, 167, 185, 32],
+            [146, 167, 137, 32],
         )?;
+        let public_ip = control(
+            "EDIT",
+            "",
+            0,
+            WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
+            [289, 167, 150, 32],
+        )?;
+        let lookup_ip = button("내 외부 IP 보기", LOOKUP_PUBLIC_IP, [446, 167, 139, 32])?;
+        let copy_ip = button("IP 복사", COPY_PUBLIC_IP, [592, 167, 60, 32])?;
         let address_label = label("상대 주소", [28, 136, 76, 24])?;
         let address = control(
             "EDIT",
@@ -366,6 +383,9 @@ impl App {
                 tcp,
                 tcp_listen,
                 tcp_connect,
+                public_ip,
+                lookup_ip,
+                copy_ip,
                 address_label,
                 address,
                 port_label,
@@ -390,6 +410,8 @@ impl App {
             tab: Tab::Send,
             tcp: false,
             tcp_listen: None,
+            ip_lookup: None,
+            public_ip_ready: false,
             source: None,
             session: None,
             state: None,
@@ -443,6 +465,13 @@ impl App {
                 self.layout();
                 self.render();
             }
+            LOOKUP_PUBLIC_IP if self.tcp && self.ip_lookup.is_none() => self.lookup_public_ip(),
+            COPY_PUBLIC_IP if self.tcp && self.public_ip_ready => {
+                copy_edit(self.widgets.public_ip);
+                if !self.busy() {
+                    self.set_status("외부 IP를 복사했습니다.".into());
+                }
+            }
             PICK if self.tab == Tab::Send && !self.busy() => match file_dialog(self.hwnd, None) {
                 Ok(Some(path)) => self.select(path),
                 Err(err) => self.set_status(err.to_string()),
@@ -458,9 +487,7 @@ impl App {
                 self.set_status("상대 PC에 TCP 접속을 시작합니다…".into());
             }
             CLIPBOARD if self.tab == Tab::Send && self.displayed_code.is_some() => {
-                message(self.widgets.code, EM_SETSEL, 0, -1);
-                message(self.widgets.code, WM_COPY, 0, 0);
-                message(self.widgets.code, EM_SETSEL, 0, 0);
+                copy_edit(self.widgets.code);
                 self.set_status(if self.tcp && !self.listening() {
                     "코드를 수신자에게 전달하세요. 수신자가 대기를 시작하면 연결하기를 누르세요."
                         .into()
@@ -530,8 +557,11 @@ impl App {
         move_widget(w.code, self.dpi, [28, code_y, 486, 33]);
         move_widget(w.clipboard, self.dpi, [526, code_y, 126, 33]);
         move_widget(w.start, self.dpi, [476, start_y, 176, 34]);
-        move_widget(w.tcp_listen, self.dpi, [28, role_y, 145, 32]);
-        move_widget(w.tcp_connect, self.dpi, [182, role_y, 185, 32]);
+        move_widget(w.tcp_listen, self.dpi, [28, role_y, 112, 32]);
+        move_widget(w.tcp_connect, self.dpi, [146, role_y, 137, 32]);
+        move_widget(w.public_ip, self.dpi, [289, role_y, 150, 32]);
+        move_widget(w.lookup_ip, self.dpi, [446, role_y, 139, 32]);
+        move_widget(w.copy_ip, self.dpi, [592, role_y, 60, 32]);
         move_widget(w.address_label, self.dpi, [28, address_y + 6, 76, 24]);
         move_widget(w.address, self.dpi, [107, address_y, 347, 32]);
         move_widget(
@@ -683,7 +713,47 @@ impl App {
         }
     }
 
+    fn lookup_public_ip(&mut self) {
+        let (send, receive) = oneshot::channel();
+        self.ip_lookup = Some(receive);
+        self.public_ip_ready = false;
+        if !self.busy() {
+            self.status = None;
+        }
+        set_text(self.widgets.public_ip, "조회 중…");
+        self.runtime.spawn(async move {
+            let _ = send.send(crate::public_ip::lookup().await);
+        });
+        self.render();
+    }
+
+    fn poll_public_ip(&mut self) {
+        let Some(lookup) = &mut self.ip_lookup else {
+            return;
+        };
+        let result = match lookup.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Err(anyhow::anyhow!("외부 IP 조회 작업이 종료되었습니다."))
+            }
+        };
+        self.ip_lookup = None;
+        self.public_ip_ready = result.is_ok();
+        match result {
+            Ok(ip) => set_text(self.widgets.public_ip, &ip.to_string()),
+            Err(error) => {
+                set_text(self.widgets.public_ip, "조회 실패");
+                if !self.busy() && self.tcp {
+                    self.status = Some(error.to_string());
+                }
+            }
+        }
+        self.render();
+    }
+
     fn poll(&mut self) {
+        self.poll_public_ip();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -730,7 +800,15 @@ impl App {
         for widget in [w.address_label, w.address] {
             visible(widget, self.tcp && !listening);
         }
-        for widget in [w.port_label, w.port, w.tcp_listen, w.tcp_connect] {
+        for widget in [
+            w.port_label,
+            w.port,
+            w.tcp_listen,
+            w.tcp_connect,
+            w.public_ip,
+            w.lookup_ip,
+            w.copy_ip,
+        ] {
             visible(widget, self.tcp);
         }
         message(w.tcp_listen, BM_SETCHECK, usize::from(listening), 0);
@@ -741,6 +819,9 @@ impl App {
         enable(w.tcp, !busy);
         enable(w.tcp_listen, !busy);
         enable(w.tcp_connect, !busy);
+        enable(w.lookup_ip, self.ip_lookup.is_none());
+        enable(w.public_ip, self.public_ip_ready);
+        enable(w.copy_ip, self.public_ip_ready);
         enable(w.address, !busy);
         enable(w.port, !busy);
         enable(w.pick, !busy);
@@ -1093,6 +1174,12 @@ fn set_text(hwnd: HWND, text: &str) {
     unsafe {
         SetWindowTextW(hwnd, wide(text).as_ptr());
     }
+}
+
+fn copy_edit(hwnd: HWND) {
+    message(hwnd, EM_SETSEL, 0, -1);
+    message(hwnd, WM_COPY, 0, 0);
+    message(hwnd, EM_SETSEL, 0, 0);
 }
 
 fn edit_text(hwnd: HWND) -> String {
