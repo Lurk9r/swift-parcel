@@ -5,7 +5,7 @@ mod folder_dialog;
 #[cfg(windows)]
 mod public_ip;
 #[cfg(windows)]
-mod tcp_inputs;
+mod saved_inputs;
 #[cfg(windows)]
 mod ui;
 

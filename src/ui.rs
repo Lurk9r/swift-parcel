@@ -7,7 +7,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
-use crate::tcp_inputs::{TcpInputs, settings_path};
+use crate::saved_inputs::{SavedInputs, settings_path};
 use anyhow::{Context, Result, ensure};
 use swiftparcel::{
     ConnectionKind, Mode, Phase, Session, Snapshot, TcpRole, code_mode, start_receive, start_send,
@@ -285,8 +285,8 @@ struct App {
     tab: Tab,
     tcp: bool,
     tcp_listen: Option<bool>,
-    tcp_inputs_path: Option<PathBuf>,
-    tcp_inputs: TcpInputs,
+    saved_inputs_path: Option<PathBuf>,
+    saved_inputs: SavedInputs,
     ip_lookup: Option<oneshot::Receiver<Result<IpAddr>>>,
     public_ip_ready: bool,
     source: Option<PathBuf>,
@@ -345,15 +345,17 @@ impl App {
             [0; 4],
         )?;
         let copy_ip = button("IP 복사", COPY_PUBLIC_IP, [0; 4])?;
-        let tcp_inputs_path = settings_path();
-        let tcp_inputs = tcp_inputs_path
+        let saved_inputs_path = settings_path();
+        let saved_inputs = saved_inputs_path
             .as_deref()
-            .map(TcpInputs::load)
+            .map(SavedInputs::load)
             .unwrap_or_default();
+        let restored_source = saved_inputs.restored_source();
+        let restored_receive_folder = saved_inputs.restored_receive_folder();
         let address_label = label("상대 주소", [0; 4])?;
         let address = control(
             "EDIT",
-            &tcp_inputs.address,
+            &saved_inputs.address,
             ADDRESS,
             WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
             [0; 4],
@@ -361,7 +363,7 @@ impl App {
         let port_label = label("대기 포트", [0; 4])?;
         let port = control(
             "EDIT",
-            &tcp_inputs
+            &saved_inputs
                 .port
                 .map_or_else(String::new, |port| port.to_string()),
             PORT,
@@ -452,12 +454,12 @@ impl App {
             tab: Tab::Send,
             tcp: false,
             tcp_listen: None,
-            tcp_inputs_path,
-            tcp_inputs,
+            saved_inputs_path,
+            saved_inputs,
             ip_lookup: None,
             public_ip_ready: false,
-            source: None,
-            receive_folder: None,
+            source: restored_source,
+            receive_folder: restored_receive_folder,
             session: None,
             state: None,
             status: None,
@@ -541,12 +543,7 @@ impl App {
                 _ => (),
             },
             PICK if self.tcp && !self.busy() => match crate::folder_dialog::choose(self.hwnd) {
-                Ok(Some(path)) => {
-                    self.receive_folder = Some(path);
-                    self.state = None;
-                    self.status = None;
-                    self.render();
-                }
+                Ok(Some(path)) => self.select(path),
                 Err(err) => self.set_status(err.to_string()),
                 _ => (),
             },
@@ -638,14 +635,30 @@ impl App {
     }
 
     fn select(&mut self, path: PathBuf) {
-        if path.is_file() {
-            self.source = Some(path);
-            self.state = None;
-            self.status = None;
-            self.render();
-        } else {
-            self.set_status("보낼 파일 하나를 선택하세요.".into());
+        match self.tab {
+            Tab::Send if path.is_file() => self.source = Some(path.clone()),
+            Tab::Receive if path.is_dir() => self.receive_folder = Some(path.clone()),
+            Tab::Send => {
+                self.set_status("보낼 파일 하나를 선택하세요.".into());
+                return;
+            }
+            Tab::Receive => {
+                self.set_status("받을 폴더를 선택하세요.".into());
+                return;
+            }
         }
+        self.state = None;
+        self.status = None;
+        if let Some(settings) = &self.saved_inputs_path
+            && SavedInputs::update(settings, |inputs| match self.tab {
+                Tab::Send => inputs.source = Some(path),
+                Tab::Receive => inputs.receive_folder = Some(path),
+            })
+            .is_err()
+        {
+            self.status = Some("선택한 경로를 설정 파일에 저장하지 못했습니다.".into());
+        }
+        self.render();
     }
 
     fn start(&mut self) {
@@ -782,15 +795,15 @@ impl App {
     }
 
     fn save_tcp_inputs(&mut self) {
-        let Some(path) = &self.tcp_inputs_path else {
+        let Some(path) = &self.saved_inputs_path else {
             return;
         };
-        let inputs = self.tcp_inputs.with_edits(
+        let inputs = self.saved_inputs.with_edits(
             &edit_text(self.widgets.address),
             &edit_text(self.widgets.port),
         );
-        if inputs.save_changes(&self.tcp_inputs, path).is_ok() {
-            self.tcp_inputs = inputs;
+        if inputs.save_changes(&self.saved_inputs, path).is_ok() {
+            self.saved_inputs = inputs;
         }
     }
 
